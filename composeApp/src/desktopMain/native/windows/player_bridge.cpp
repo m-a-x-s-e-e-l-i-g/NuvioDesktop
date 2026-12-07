@@ -52,6 +52,8 @@ typedef enum mpv_event_id {
     MPV_EVENT_LOG_MESSAGE = 2,
     MPV_EVENT_END_FILE = 7,
     MPV_EVENT_VIDEO_RECONFIG = 17,
+    MPV_EVENT_AUDIO_RECONFIG = 18,
+    MPV_EVENT_PROPERTY_CHANGE = 22,
 } mpv_event_id;
 
 typedef enum mpv_end_file_reason {
@@ -89,6 +91,7 @@ constexpr UINT_PTR NUVIO_TIMER_ID = 0x4E50;
 constexpr UINT kUiTaskTimeoutMs = 2000;
 constexpr UINT kShutdownJoinTimeoutMs = 3000;
 constexpr double kMaxVolumePercent = 200.0;
+constexpr uint64_t kAudioDevicesObserver = 1;
 
 const wchar_t *kMessageWindowClass = L"NuvioPlayerBridgeMessageWindow";
 const wchar_t *kContainerWindowClass = L"NuvioPlayerBridgeContainerWindow";
@@ -542,6 +545,7 @@ struct MpvApi {
     using mpv_set_property_fn = int (*)(mpv_handle *, const char *, mpv_format, void *);
     using mpv_set_property_string_fn = int (*)(mpv_handle *, const char *, const char *);
     using mpv_get_property_fn = int (*)(mpv_handle *, const char *, mpv_format, void *);
+    using mpv_observe_property_fn = int (*)(mpv_handle *, uint64_t, const char *, mpv_format);
     using mpv_command_fn = int (*)(mpv_handle *, const char **);
     using mpv_error_string_fn = const char *(*)(int);
     using mpv_free_fn = void (*)(void *);
@@ -561,6 +565,7 @@ struct MpvApi {
     mpv_set_property_fn setProperty = nullptr;
     mpv_set_property_string_fn setPropertyString = nullptr;
     mpv_get_property_fn getProperty = nullptr;
+    mpv_observe_property_fn observeProperty = nullptr;
     mpv_command_fn command = nullptr;
     mpv_error_string_fn errorString = nullptr;
     mpv_free_fn freeValue = nullptr;
@@ -621,6 +626,7 @@ struct MpvApi {
         setProperty = loadSymbol<mpv_set_property_fn>("mpv_set_property");
         setPropertyString = loadSymbol<mpv_set_property_string_fn>("mpv_set_property_string");
         getProperty = loadSymbol<mpv_get_property_fn>("mpv_get_property");
+        observeProperty = loadSymbol<mpv_observe_property_fn>("mpv_observe_property");
         command = loadSymbol<mpv_command_fn>("mpv_command");
         errorString = loadSymbol<mpv_error_string_fn>("mpv_error_string");
         freeValue = loadSymbol<mpv_free_fn>("mpv_free");
@@ -1838,6 +1844,8 @@ private:
             setMpvOptionStringLocked("input-default-bindings", "yes");
             setMpvOptionStringLocked("input-vo-keyboard", "no");
             setMpvOptionStringLocked("keep-open", "yes");
+            // Keep the selected track while Windows has no usable render endpoint.
+            setMpvOptionStringLocked("audio-fallback-to-null", "yes");
             setMpvOptionStringLocked("sub-ass-override", "no");
             setMpvOptionStringLocked("volume-max", "200");
             setMpvOptionStringLocked("vo", "gpu-next,gpu,");
@@ -1914,6 +1922,7 @@ private:
             if (initResult < 0) {
                 throw std::runtime_error(std::string("mpv_initialize failed: ") + api.errorText(initResult));
             }
+            api.observeProperty(mpv, kAudioDevicesObserver, "audio-device-list", MPV_FORMAT_NONE);
 
             std::vector<const char *> loadCommand = {"loadfile", sourceUrl.c_str()};
             std::string loadOptions;
@@ -2152,7 +2161,17 @@ private:
         appliedVideoFilter = wanted;
     }
 
+    bool hasWasapiEndpoint() {
+        const auto count = int64Property("audio-device-list/count", 0);
+        for (long long index = 0; index < count; ++index) {
+            std::string key = "audio-device-list/" + std::to_string(index) + "/name";
+            if (stringProperty(key.c_str(), "").rfind("wasapi/", 0) == 0) return true;
+        }
+        return false;
+    }
+
     void drainMpvEvents() {
+        bool retryAudioOutput = false;
         while (!stopping.load()) {
             mpv_handle *current = nullptr;
             {
@@ -2167,6 +2186,19 @@ private:
             if (!event) continue;
             if (event->event_id == MPV_EVENT_SHUTDOWN) {
                 return;
+            }
+            const bool devicesChanged = event->event_id == MPV_EVENT_PROPERTY_CHANGE &&
+                event->reply_userdata == kAudioDevicesObserver;
+            if (devicesChanged) {
+                retryAudioOutput = hasWasapiEndpoint();
+            }
+            if (retryAudioOutput && (devicesChanged || event->event_id == MPV_EVENT_AUDIO_RECONFIG)) {
+                const auto output = stringProperty("current-ao", "");
+                if (output == "null" || output == "openal") {
+                    // The device notification can arrive before mpv finishes falling back.
+                    retryAudioOutput = false;
+                    command({"ao-reload"});
+                }
             }
             if (event->event_id == MPV_EVENT_LOG_MESSAGE) {
                 const auto *message = static_cast<const mpv_event_log_message *>(event->data);
