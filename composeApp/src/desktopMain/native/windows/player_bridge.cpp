@@ -2197,7 +2197,9 @@ private:
                 if (output == "null" || output == "openal") {
                     // The device notification can arrive before mpv finishes falling back.
                     retryAudioOutput = false;
-                    command({"ao-reload"});
+                    if (stringProperty("audio-device", "") == "auto" && stringProperty("ao", "").empty()) {
+                        command({"ao-reload"});
+                    }
                 }
             }
             if (event->event_id == MPV_EVENT_LOG_MESSAGE) {
